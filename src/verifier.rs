@@ -1,137 +1,133 @@
 //! UltraHonk verifier
 
+use soroban_sdk::{crypto::bn254::Fr, Bytes, Env, Vec};
 use crate::{
-    field::Fr, shplemini::verify_shplemini, sumcheck::verify_sumcheck,
-    transcript::generate_transcript, utils::load_proof,
+    types::VerificationKey,
+    shplemini::verify_shplemini, sumcheck::verify_sumcheck,
+    transcript::generate_transcript, utils::{load_proof, load_public_inputs, load_vk},
 };
+use core::clone::Clone;
 
-#[cfg(feature = "serde_json")]
-use crate::utils::load_vk_from_json;
-
-#[cfg(not(feature = "std"))]
-use alloc::{format, string::String, vec::Vec};
 // ===============================================
 
 /// Error type describing the specific reason verification failed.
 #[derive(Debug)]
 pub enum VerifyError {
-    InvalidInput(String),
-    SumcheckFailed(String),
-    ShplonkFailed(String),
-}
-
-/// Allow converting VerifyError into a String for debugging and logging.
-impl From<VerifyError> for String {
-    fn from(err: VerifyError) -> String {
-        match err {
-            VerifyError::InvalidInput(s) => format!("Invalid input: {}", s),
-            VerifyError::SumcheckFailed(s) => format!("Sum-check failed: {}", s),
-            VerifyError::ShplonkFailed(s) => format!("Shplonk failed: {}", s),
-        }
-    }
+    InvalidInput,
+    SumcheckFailed,
+    ShplonkFailed,
 }
 
 pub struct UltraHonkVerifier {
-    vk: crate::types::VerificationKey,
+    env: Env,
+    vk: VerificationKey,
 }
 
 impl UltraHonkVerifier {
-    pub fn new_with_vk(vk: crate::types::VerificationKey) -> Self {
-        Self { vk }
-    }
-
-    #[cfg(feature = "serde_json")]
-    pub fn new_from_json(json_data: &str) -> Self {
-        Self {
-            vk: load_vk_from_json(json_data),
-        }
+    /// Create a new verifier from VK bytes (barretenberg binary format, 1760 bytes)
+    pub fn new(env: &Env, vk_bytes: &Bytes) -> Self {
+        let vk = load_vk(env, vk_bytes);
+        Self { env: env.clone(), vk }
     }
 
     /// Expose a reference to the parsed VK for debugging/inspection.
-    pub fn get_vk(&self) -> &crate::types::VerificationKey {
+    pub fn get_vk(&self) -> &VerificationKey {
         &self.vk
     }
 
     /// Top-level verify; return type changed from String to the concrete VerifyError.
     pub fn verify(
         &self,
-        proof_bytes: &[u8],
-        public_inputs_bytes: &[Vec<u8>],
+        proof_bytes: Bytes,
+        public_inputs_bytes: Bytes,
     ) -> Result<(), VerifyError> {
         // 1) parse proof
-        let proof = load_proof(proof_bytes);
+        let proof = load_proof(&self.env, &proof_bytes);
+        let public_inputs = load_public_inputs(&self.env, &public_inputs_bytes);
 
         // 2) sanity on public inputs
-        // If VK metadata is missing/zero, fall back to actual provided public inputs.
-        // Newer bb versions may omit header fields in vk_fields.json.
-        // We avoid failing hard here and instead trust caller-provided inputs.
+        if self.vk.public_inputs_size != 0 {
+            let expected = self.vk.public_inputs_size.saturating_sub(16);
+            let provided = public_inputs.len();
+            if expected != provided {
+                return Err(VerifyError::InvalidInput);
+            }
+        }        
 
         // 3) Fiat–Shamir transcript
         // In bb v0.87.0, publicInputsSize includes pairing point object (16 elements)
-        let pis_total = public_inputs_bytes.len() as u64 + 16;
+        let pis_total = public_inputs.len() + 16;
         let pub_offset = if self.vk.pub_inputs_offset != 0 {
             self.vk.pub_inputs_offset
         } else {
             1
         };
         let mut tx = generate_transcript(
+            &self.env,
             &proof,
-            public_inputs_bytes,
+            public_inputs.clone(),
             self.vk.circuit_size,
             pis_total,
             pub_offset, // pubInputsOffset
         );
 
         // 4) compute Δₚᵢ and inject
-        tx.rel_params.public_inputs_delta = Self::public_inputs_delta(
-            public_inputs_bytes,
+        tx.rel_params.public_inputs_delta = self.public_inputs_delta(
+            &public_inputs,
             &proof.pairing_point_object,
-            tx.rel_params.beta,
-            tx.rel_params.gamma,
+            tx.rel_params.beta.clone(),
+            tx.rel_params.gamma.clone(),
             pub_offset,
             self.vk.circuit_size,
-        )
-        .map_err(VerifyError::InvalidInput)?;
+        );
 
-        // 5) Sum-check: returns SumcheckFailed when this step fails.
-        verify_sumcheck(&proof, &tx, &self.vk).map_err(VerifyError::SumcheckFailed)?;
+        verify_sumcheck(&self.env, &proof, &tx, &self.vk)?;
 
         // 6) Shplonk (batch opening): returns ShplonkFailed when this stage fails.
-        verify_shplemini(&proof, &self.vk, &tx).map_err(VerifyError::ShplonkFailed)?;
+        verify_shplemini(&self.env, &proof, &self.vk, &tx)?;
 
         Ok(())
     }
 
     fn public_inputs_delta(
-        public_inputs: &[Vec<u8>],
-        pairing_point_object: &[Fr],
+        &self,
+        public_inputs: &Vec<Fr>,
+        pairing_point_object: &Vec<Fr>,
         beta: Fr,
         gamma: Fr,
-        offset: u64,
-        n: u64,
-    ) -> Result<Fr, String> {
-        let mut num = Fr::one();
-        let mut den = Fr::one();
+        offset: u32,
+        n: u32,
+    ) -> Fr {
+        let mut num = Fr::one(&self.env);
+        let mut den = Fr::one(&self.env);
 
-        let mut num_acc = gamma + beta * Fr::from_u64(n + offset);
-        let mut den_acc = gamma - beta * Fr::from_u64(offset + 1);
+        // gamma + beta * (n + offset)
+        let n_plus_offset = Fr::from_u32(&self.env, n + offset);
+        let mut num_acc = gamma.clone() + beta.clone() * n_plus_offset;
 
-        for bytes in public_inputs {
-            let pi = Fr::from_bytes(bytes.as_slice().try_into().unwrap());
-            num = num * (num_acc + pi);
-            den = den * (den_acc + pi);
-            num_acc = num_acc + beta;
-            den_acc = den_acc - beta;
+        // gamma - beta * (offset + 1)
+        let offset_plus_one = Fr::from_u32(&self.env, offset + 1);
+        let mut den_acc = gamma - beta.clone() * offset_plus_one;
+
+        // Iterate over public_inputs
+        for i in 0..public_inputs.len() {
+            let pi = public_inputs.get(i).unwrap();
+            num = num * (num_acc.clone() + pi.clone());
+            den = den * (den_acc.clone() + pi.clone());
+            num_acc = num_acc + beta.clone();
+            den_acc = den_acc - beta.clone();
         }
-        for pi in pairing_point_object {
-            num = num * (num_acc + *pi);
-            den = den * (den_acc + *pi);
-            num_acc = num_acc + beta;
-            den_acc = den_acc - beta;
+
+        // Iterate over pairing_point_object
+        for i in 0..pairing_point_object.len() {
+            let pi = pairing_point_object.get(i).unwrap();
+            num = num * (num_acc.clone() + pi.clone());
+            den = den * (den_acc.clone() + pi.clone());
+            num_acc = num_acc + beta.clone();
+            den_acc = den_acc - beta.clone();
         }
-        let den_inv = den
-            .inverse()
-            .ok_or_else(|| String::from("public inputs delta denominator is zero"))?;
-        Ok(num * den_inv)
+
+        let den_inv = den.inv();
+        num * den_inv
     }
 }

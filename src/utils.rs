@@ -1,152 +1,246 @@
-//! Utilities for loading Proof and VerificationKey, plus byte↔field/point conversion.
+//! Utilities for loading Proof from bytes.
 
-use crate::field::Fr;
-use crate::types::{G1Point, Proof, VerificationKey};
-use ark_bn254::{Fq, G1Affine};
-use ark_ff::{BigInteger256, PrimeField};
-use num_bigint::BigUint;
-use num_traits::Num;
+use crate::types::{Proof, VerificationKey};
+use soroban_sdk::{crypto::bn254::{Bn254G1Affine, Fr}, Bytes, BytesN, Env, Vec};
 
-#[cfg(not(feature = "std"))]
-use alloc::{string::String, vec::Vec};
+/// BB binary VK format: 32-byte header (4 x u64) + 27 G1 points (64 bytes each) = 1760 bytes
+/// Note: q_nnf is not in BB format, we use generator as placeholder
+const VK_BB_SIZE: u32 = 32 + 27 * 64; // 1760
 
-/// BigUint -> Fq by LE bytes (auto-reduced mod p)
-fn biguint_to_fq_mod(x: &BigUint) -> Fq {
-    let le = x.to_bytes_le();
-    Fq::from_le_bytes_mod_order(&le)
-}
 
-/// Convert 32 bytes into an Fr.
-fn bytes_to_fr(bytes: &[u8; 32]) -> Fr {
-    Fr::from_bytes(bytes)
-}
+// Conversion Logic
+// BB format (128 bytes):     [x_lo: 32][x_hi: 32][y_lo: 32][y_hi: 32]
+//                               │         │         │         │
+//                               ▼         ▼         ▼         ▼
+//                            136 bits  118 bits  136 bits  118 bits
+//                            (17 bytes)(15 bytes)(17 bytes)(15 bytes)
 
-/// Big-Endian 32 byte to Fq (accept mod p)
+// ETH format (64 bytes):     [────── x: 32 ──────][────── y: 32 ──────]
 
-/// Fq to 32-byte big-endian
-pub fn fq_to_be_bytes(f: &Fq) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    let bi: BigInteger256 = (*f).into(); // 4 × 64-bit limbs (LE)
-    for (i, limb) in bi.0.iter().rev().enumerate() {
-        out[i * 8..(i + 1) * 8].copy_from_slice(&limb.to_be_bytes());
-    }
+// Reconstruction:            x = x_lo | (x_hi << 136)
+//                            y = y_lo | (y_hi << 136)
+/// Convert barretenberg 128-byte G1 (4 limbs) to Ethereum 64-byte G1 (x||y BE)
+fn bb_g1_to_eth_g1(bb: &[u8; 128]) -> [u8; 64] {
+    let mut out = [0u8; 64];
+
+    // x_lo | (x_hi << 136)  where 136 bits = 17 bytes
+    // High 15 bytes of x come from x_hi[17..32]
+    // Low 17 bytes of x come from x_lo[15..32]
+    out[0..15].copy_from_slice(&bb[32 + 17..64]);   // x_hi[17..32]
+    out[15..32].copy_from_slice(&bb[15..32]);       // x_lo[15..32]
+
+    // Same for y
+    out[32..47].copy_from_slice(&bb[96 + 17..128]); // y_hi[17..32]
+    out[47..64].copy_from_slice(&bb[64 + 15..96]);  // y_lo[15..32]
+
     out
 }
 
-/// Fq to (low136, high(<=118)) each 32-byte BE
-pub fn fq_to_halves_be(f: &Fq) -> ([u8; 32], [u8; 32]) {
-    let be = fq_to_be_bytes(f);
-    let big = BigUint::from_bytes_be(&be);
-    let mask = (BigUint::from(1u8) << 136) - 1u8; // 2^136 − 1
-    let low = &big & &mask; // lower 136 bits
-    let high = &big >> 136; // upper bits
+/// Convert Ethereum 64-byte G1 to barretenberg 128-byte G1 (4 limbs)
+pub(crate) fn eth_g1_to_bb_g1(eth: &[u8; 64]) -> [u8; 128] {
+    let mut out = [0u8; 128];
 
-    fn to_arr(x: BigUint) -> [u8; 32] {
-        let mut arr = [0u8; 32];
-        let bytes = x.to_bytes_be();
-        arr[32 - bytes.len()..].copy_from_slice(&bytes);
-        arr
-    }
+    // x_lo = x & ((1 << 136) - 1)  →  lower 17 bytes
+    // x_hi = x >> 136              →  upper 15 bytes
+    out[15..32].copy_from_slice(&eth[15..32]);      // x_lo[15..32]
+    out[32 + 17..64].copy_from_slice(&eth[0..15]);  // x_hi[17..32]
 
-    (to_arr(low), to_arr(high))
+    // Same for y
+    out[64 + 15..96].copy_from_slice(&eth[47..64]); // y_lo[15..32]
+    out[96 + 17..128].copy_from_slice(&eth[32..47]);// y_hi[17..32]
+
+    out
 }
+
+/// Load a VerificationKey from barretenberg's binary VK format (1760 bytes).
+/// Format: [circuit_size: u64][log_circuit_size: u64][public_inputs_size: u64][pub_inputs_offset: u64][27 G1 points]
+pub fn load_vk(env: &Env, bo: &Bytes) -> VerificationKey {
+    assert!(bo.len() == VK_BB_SIZE, "VK size mismatch: expected {} got {}", VK_BB_SIZE, bo.len());
+
+    let mut bytes = [0u8; VK_BB_SIZE as usize];
+    bo.copy_into_slice(&mut bytes);
+
+    let mut idx = 0usize;
+
+    // Read u64 big-endian from bytes
+    let mut read_u64 = || -> u64 {
+        let mut arr = [0u8; 8];
+        arr.copy_from_slice(&bytes[idx..idx + 8]);
+        idx += 8;
+        u64::from_be_bytes(arr)
+    };
+
+    // Header
+    let circuit_size = read_u64() as u32;
+    let log_circuit_size = read_u64() as u32;
+    let public_inputs_size = read_u64() as u32;
+    let pub_inputs_offset = read_u64() as u32;
+
+    // Read G1 point (64 bytes)
+    let mut read_point = || -> Bn254G1Affine {
+        let mut arr = [0u8; 64];
+        arr.copy_from_slice(&bytes[idx..idx + 64]);
+        idx += 64;
+        Bn254G1Affine::from_bytes(BytesN::from_array(env, &arr))
+    };
+
+    // Read 27 points in BB order (q_nnf not included)
+    let qm = read_point();
+    let qc = read_point();
+    let ql = read_point();
+    let qr = read_point();
+    let qo = read_point();
+    let q4 = read_point();
+    let q_lookup = read_point();
+    let q_arith = read_point();
+    let q_delta_range = read_point();
+    let q_elliptic = read_point();
+    let q_memory = read_point();
+    let q_poseidon2_external = read_point();
+    let q_poseidon2_internal = read_point();
+    let s1 = read_point();
+    let s2 = read_point();
+    let s3 = read_point();
+    let s4 = read_point();
+    let id1 = read_point();
+    let id2 = read_point();
+    let id3 = read_point();
+    let id4 = read_point();
+    let t1 = read_point();
+    let t2 = read_point();
+    let t3 = read_point();
+    let t4 = read_point();
+    let lagrange_first = read_point();
+    let lagrange_last = read_point();
+
+    // q_nnf not in BB format - use generator as placeholder
+    let q_nnf = Bn254G1Affine::zero(env);
+
+    VerificationKey {
+        circuit_size,
+        log_circuit_size,
+        public_inputs_size,
+        pub_inputs_offset,
+        qm,
+        qc,
+        ql,
+        qr,
+        qo,
+        q4,
+        q_lookup,
+        q_arith,
+        q_delta_range,
+        q_elliptic,
+        q_memory,
+        q_nnf,
+        q_poseidon2_external,
+        q_poseidon2_internal,
+        s1,
+        s2,
+        s3,
+        s4,
+        id1,
+        id2,
+        id3,
+        id4,
+        t1,
+        t2,
+        t3,
+        t4,
+        lagrange_first,
+        lagrange_last,
+    }
+}
+
 
 /// Load a Proof from a byte array (e.g. read from proof.bin).
 ///
 /// Note (bb v0.87.0): G1 coordinates are encoded as two limbs per coordinate
 /// using the (lo136, hi<=118) split and stored in the order (x_lo, x_hi, y_lo, y_hi).
-pub fn load_proof(proof_bytes: &[u8]) -> Proof {
-    let mut cursor = 0usize;
+/// TODO: the conversion from bb internal format to a Soroban/Ethereum compatible point
+/// serialization format really should've been done off-chain.
+pub fn load_proof(env: &Env, proof_bytes: &Bytes) -> Proof {
+    use soroban_sdk::Vec;
 
-    // Helper: read next 128 bytes as G1Point using 136-bit limb split (x = x0 | (x1<<136))
-    fn read_g1(bytes: &[u8], cur: &mut usize) -> G1Point {
-        use num_bigint::BigUint;
-        let x0 = BigUint::from_bytes_be(&bytes[*cur..*cur + 32]);
-        let x1 = BigUint::from_bytes_be(&bytes[*cur + 32..*cur + 64]);
-        let y0 = BigUint::from_bytes_be(&bytes[*cur + 64..*cur + 96]);
-        let y1 = BigUint::from_bytes_be(&bytes[*cur + 96..*cur + 128]);
+    let mut cursor: u32 = 0;
+
+    // Helper: read next 128 bytes as Bn254G1Affine using 136-bit limb split
+    let read_g1 = |cur: &mut u32| -> Bn254G1Affine {
+        let slice = proof_bytes.slice(*cur..*cur + 128);
+        let mut bb_bytes = [0u8; 128];
+        slice.copy_into_slice(&mut bb_bytes);
         *cur += 128;
-        let shift = 136u32;
-        let bx = &x0 | (&x1 << shift);
-        let by = &y0 | (&y1 << shift);
-        let fx = biguint_to_fq_mod(&bx);
-        let fy = biguint_to_fq_mod(&by);
-        G1Point { x: fx, y: fy }
-    }
+
+        // Convert to Ethereum format (64 bytes)
+        let eth_bytes = bb_g1_to_eth_g1(&bb_bytes);
+
+        Bn254G1Affine::from_bytes(BytesN::from_array(env, &eth_bytes))
+    };
 
     // Helper: read next 32 bytes as Fr
-    fn read_fr(bytes: &[u8], cur: &mut usize) -> Fr {
+    let read_fr = |cur: &mut u32| -> Fr {
+        let slice = proof_bytes.slice(*cur..*cur + 32);
         let mut arr = [0u8; 32];
-        arr.copy_from_slice(&bytes[*cur..*cur + 32]);
+        slice.copy_into_slice(&mut arr);
         *cur += 32;
-        bytes_to_fr(&arr)
-    }
+        Fr::from_bytes(BytesN::from_array(env, &arr))
+    };
 
     // 0) pairing point object: 16 Fr elements
-    let mut pairing_point_object = Vec::with_capacity(16);
+    let mut pairing_point_object: Vec<Fr> = Vec::new(env);
     for _ in 0..16 {
-        pairing_point_object.push(read_fr(proof_bytes, &mut cursor));
+        pairing_point_object.push_back(read_fr(&mut cursor));
     }
 
     // 1) w1, w2, w3
-    let w1 = read_g1(proof_bytes, &mut cursor);
-    let w2 = read_g1(proof_bytes, &mut cursor);
-    let w3 = read_g1(proof_bytes, &mut cursor);
+    let w1 = read_g1(&mut cursor);
+    let w2 = read_g1(&mut cursor);
+    let w3 = read_g1(&mut cursor);
 
     // 2) lookup_read_counts, lookup_read_tags
-    let lookup_read_counts = read_g1(proof_bytes, &mut cursor);
-    let lookup_read_tags = read_g1(proof_bytes, &mut cursor);
+    let lookup_read_counts = read_g1(&mut cursor);
+    let lookup_read_tags = read_g1(&mut cursor);
 
     // 3) w4
-    let w4 = read_g1(proof_bytes, &mut cursor);
+    let w4 = read_g1(&mut cursor);
 
     // 4) lookup_inverses, z_perm
-    let lookup_inverses = read_g1(proof_bytes, &mut cursor);
-    let z_perm = read_g1(proof_bytes, &mut cursor);
+    let lookup_inverses = read_g1(&mut cursor);
+    let z_perm = read_g1(&mut cursor);
 
     // 5) sumcheck_univariates: 28 rounds × 8 Fr each
-    let mut sumcheck_univariates = Vec::new();
+    let mut sumcheck_univariates: Vec<Vec<Fr>> = Vec::new(env);
     for _ in 0..28 {
-        let mut row = Vec::with_capacity(8);
+        let mut row: Vec<Fr> = Vec::new(env);
         for _ in 0..8 {
-            row.push(read_fr(proof_bytes, &mut cursor));
+            row.push_back(read_fr(&mut cursor));
         }
-        sumcheck_univariates.push(row);
+        sumcheck_univariates.push_back(row);
     }
 
-    // 6) sumcheck_evaluations: auto-detect 40 or 41 entries from total file length
-    let mut sumcheck_evaluations = Vec::new();
-    let size_40 = 16 * 32 /*pairing*/
-        + 8 * 128 /*wires & lookups before univariates*/
-        + 28 * 8 * 32 /*univariates*/
-        + 40 * 32 /*evals*/
-        + 27 * 128 /*fold comms*/
-        + 28 * 32 /*A evals*/
-        + 2 * 128; /*Q + quotient*/
-    let evals_to_read = if proof_bytes.len() >= size_40 + 32 {
-        41
-    } else {
-        40
-    };
-    for _ in 0..evals_to_read {
-        sumcheck_evaluations.push(read_fr(proof_bytes, &mut cursor));
+    // 6) sumcheck_evaluations: 40 entries
+    // TODO: verify evaluation count - currently 40 based on proof file size analysis:
+    // 14592 bytes = 16*32 + 8*128 + 28*8*32 + 40*32 + 27*128 + 28*32 + 2*128
+    let mut sumcheck_evaluations: Vec<Fr> = Vec::new(env);
+    for _ in 0..40 {
+        sumcheck_evaluations.push_back(read_fr(&mut cursor));
     }
 
-    // 7) gemini_fold_comms: 27 G1Points
-    let mut gemini_fold_comms = Vec::new();
+    // 7) gemini_fold_comms: 27 G1 points
+    let mut gemini_fold_comms: Vec<Bn254G1Affine> = Vec::new(env);
     for _ in 0..27 {
-        gemini_fold_comms.push(read_g1(proof_bytes, &mut cursor));
+        gemini_fold_comms.push_back(read_g1(&mut cursor));
     }
 
     // 8) gemini_a_evaluations: 28 Fr
-    let mut gemini_a_evaluations = Vec::new();
+    let mut gemini_a_evaluations: Vec<Fr> = Vec::new(env);
     for _ in 0..28 {
-        gemini_a_evaluations.push(read_fr(proof_bytes, &mut cursor));
+        gemini_a_evaluations.push_back(read_fr(&mut cursor));
     }
 
     // 9) shplonk_q, kzg_quotient
-    let shplonk_q = read_g1(proof_bytes, &mut cursor);
-    let kzg_quotient = read_g1(proof_bytes, &mut cursor);
+    let shplonk_q = read_g1(&mut cursor);
+    let kzg_quotient = read_g1(&mut cursor);
 
     Proof {
         pairing_point_object,
@@ -167,221 +261,23 @@ pub fn load_proof(proof_bytes: &[u8]) -> Proof {
     }
 }
 
-/// Load a VerificationKey from a JSON string containing an array of hex‐encoded field‐elements.
-#[cfg(feature = "serde_json")]
-pub fn load_vk_from_json(json_data: &str) -> VerificationKey {
-    // Parse JSON into Vec<String>
-    let vk_fields: Vec<String> = serde_json::from_str(json_data).unwrap();
-    // Expect v0.87.0 header(3) + 28*4 limbs
-    assert!(vk_fields.len() >= 3, "VK JSON must contain header elements");
 
-    // Helper to parse hex field element to u64 (fits for small header values)
-    fn parse_u64_hex(s: &str) -> u64 {
-        let x = BigUint::from_str_radix(s.trim_start_matches("0x"), 16).unwrap();
-        x.to_u64_digits().get(0).copied().unwrap_or(0)
+/// Load public inputs from bytes. Each input is 32 bytes big-endian Fr.
+pub fn load_public_inputs(env: &Env, public_inputs_bytes: &Bytes) -> Vec<Fr> {
+    let len = public_inputs_bytes.len();
+    let num_inputs = len / 32;
+    // Ensure exact chunks (no partial inputs)
+    assert!(len == num_inputs * 32, "public inputs must be exact 32-byte chunks");
+
+    let mut result: Vec<Fr> = Vec::new(env);
+    for i in 0..num_inputs {
+        let start = i * 32;
+        let slice = public_inputs_bytes.slice(start..start + 32);
+        let mut arr = [0u8; 32];
+        slice.copy_into_slice(&mut arr);
+        result.push_back(Fr::from_bytes(BytesN::from_array(env, &arr)));
     }
 
-    // Parse VK header (barretenberg v0.87.0):
-    //   [0] log_circuit_size, [1] num_public_inputs, [2] pub_inputs_offset
-    let h0 = parse_u64_hex(&vk_fields[0]);
-    let public_inputs_size = if vk_fields.len() > 1 {
-        parse_u64_hex(&vk_fields[1])
-    } else {
-        0
-    };
-    let pub_inputs_offset = if vk_fields.len() > 2 {
-        parse_u64_hex(&vk_fields[2])
-    } else {
-        0
-    };
-    // Some builds store circuit_size in [0], others store log2(circuit_size).
-    // If the value is a power of two, treat it as circuit_size and compute log; otherwise treat it as log value.
-    let (circuit_size_u64, log_circuit_size) = if h0 != 0 && (h0 & (h0 - 1)) == 0 {
-        let mut lg = 0u64;
-        let mut n = h0;
-        while n > 1 {
-            n >>= 1;
-            lg += 1;
-        }
-        (h0, lg)
-    } else {
-        let cs = 1u64.checked_shl(h0 as u32).expect("circuit_size too large");
-        (cs, h0)
-    };
-
-    // Fixed for v0.87.0: header_len=3, limbs_per_point=4 (lo_x, hi_x, lo_y, hi_y).
-    let mut field_index = 3usize;
-    // Attempt to auto-synchronize start of G1 limbs in vk_fields.json by sliding until a valid point is found.
-    {
-        let max_probe = 16usize;
-        let len = vk_fields.len();
-        'outer: for offset in 0..max_probe {
-            if field_index + offset + 3 >= len {
-                break;
-            }
-            let ix = field_index + offset;
-            let parse = |i: usize| {
-                BigUint::from_str_radix(vk_fields[i].trim_start_matches("0x"), 16).unwrap()
-            };
-            let lx = parse(ix);
-            let hx = parse(ix + 1);
-            let ly = parse(ix + 2);
-            let hy = parse(ix + 3);
-            let pt = read_g1_from_limbs(&lx, &hx, &ly, &hy);
-            let aff = G1Affine::new_unchecked(pt.x, pt.y);
-            if aff.is_on_curve() && aff.is_in_correct_subgroup_assuming_on_curve() {
-                field_index = ix;
-                break 'outer;
-            }
-        }
-    }
-
-    // Safe reader: 4 limbs → G1 using fixed v0.87.0 encoding (lo136, hi<=118) per coordinate.
-    // Falls back to a couple of alternative assemblies if on-curve check fails.
-    fn read_g1_from_limbs(lx: &BigUint, hx: &BigUint, ly: &BigUint, hy: &BigUint) -> G1Point {
-        // Primary: lo | (hi << 136)
-        let assemble = |lo: &BigUint, hi: &BigUint, shift: u32| -> BigUint { lo | (hi << shift) };
-        let mut try_pairs: [([&BigUint; 2], [&BigUint; 2]); 2] =
-            [([lx, hx], [ly, hy]), ([ly, hy], [lx, hx])];
-        let shifts = [136u32, 128u32];
-        for &shift in &shifts {
-            for &(ref ax, ref ay) in &try_pairs {
-                let bx = assemble(ax[0], ax[1], shift);
-                let by = assemble(ay[0], ay[1], shift);
-                let x = biguint_to_fq_mod(&bx);
-                let y = biguint_to_fq_mod(&by);
-                let aff = G1Affine::new_unchecked(x, y);
-                if aff.is_on_curve() && aff.is_in_correct_subgroup_assuming_on_curve() {
-                    return G1Point { x: aff.x, y: aff.y };
-                }
-            }
-        }
-        G1Point {
-            x: Fq::from(0u64),
-            y: Fq::from(0u64),
-        }
-    }
-
-    macro_rules! read_g1 {
-        () => {{
-            let low_x = &vk_fields[field_index];
-            let high_x = &vk_fields[field_index + 1];
-            let low_y = &vk_fields[field_index + 2];
-            let high_y = &vk_fields[field_index + 3];
-            let lx = BigUint::from_str_radix(low_x.trim_start_matches("0x"), 16).unwrap();
-            let hx = BigUint::from_str_radix(high_x.trim_start_matches("0x"), 16).unwrap();
-            let ly = BigUint::from_str_radix(low_y.trim_start_matches("0x"), 16).unwrap();
-            let hy = BigUint::from_str_radix(high_y.trim_start_matches("0x"), 16).unwrap();
-            field_index += 4;
-            read_g1_from_limbs(&lx, &hx, &ly, &hy)
-        }};
-    }
-
-    // Follow bb v0.87.0 vk_fields.json order (wire/commitment order in fields file):
-    // qm, qc, ql, qr, qo, q4, q_lookup, q_arith, q_delta_range, q_elliptic, q_memory(qAux),
-    // q_poseidon2_external, q_poseidon2_internal, s1..s4, id1..id4, t1..t4, lagrange_first, lagrange_last
-    let qm = read_g1!();
-    let qc = read_g1!();
-    let ql = read_g1!();
-    let qr = read_g1!();
-    let qo = read_g1!();
-    let q4 = read_g1!();
-    let q_lookup = read_g1!();
-    let q_arith = read_g1!();
-    let q_delta_range = read_g1!();
-    let q_elliptic = read_g1!();
-    let q_memory = read_g1!(); // qAux
-    let q_poseidon2_external = read_g1!();
-    let q_poseidon2_internal = read_g1!();
-    let s1 = read_g1!();
-    let s2 = read_g1!();
-    let s3 = read_g1!();
-    let s4 = read_g1!();
-    // bb v0.87.0 order: IDs come before table commitments
-    let id1 = read_g1!();
-    let id2 = read_g1!();
-    let id3 = read_g1!();
-    let id4 = read_g1!();
-    let t1 = read_g1!();
-    let t2 = read_g1!();
-    let t3 = read_g1!();
-    let t4 = read_g1!();
-    let lagrange_first = read_g1!();
-    let lagrange_last = read_g1!();
-
-    VerificationKey {
-        circuit_size: circuit_size_u64,
-        log_circuit_size,
-        public_inputs_size,
-        pub_inputs_offset,
-        qm,
-        qc,
-        ql,
-        qr,
-        qo,
-        q4,
-        q_lookup,
-        q_arith,
-        q_delta_range,
-        q_elliptic,
-        q_memory,
-        q_nnf: G1Point {
-            x: Fq::from(0u64),
-            y: Fq::from(0u64),
-        },
-        q_poseidon2_external,
-        q_poseidon2_internal,
-        s1,
-        s2,
-        s3,
-        s4,
-        id1,
-        id2,
-        id3,
-        id4,
-        t1,
-        t2,
-        t3,
-        t4,
-        lagrange_first,
-        lagrange_last,
-    }
+    result
 }
 
-/// Load a VerificationKey from a `vk` binary emitted by `bb write_vk --output_format bytes_and_fields`.
-/// This parser assumes the `vk` file contains a flat sequence of BN254 G1 affine elements (x||y),
-/// each coordinate encoded as 32-byte big-endian field element. If the length does not match an
-/// integral number of points, or on-curve checks fail, this function returns None.
-
-/// Load a proof and public inputs from a byte array.
-pub fn load_proof_and_public_inputs(bytes: &[u8]) -> (Vec<Fr>, Vec<u8>) {
-    // First 4 bytes = total number of field elements (big-endian)
-    let total_fields = u32::from_be_bytes(bytes[0..4].try_into().unwrap()) as usize;
-
-    // Proof is always 440 field elements
-    const PROOF_NUM_FIELDS: usize = 440;
-    assert!(
-        total_fields >= PROOF_NUM_FIELDS,
-        "total_fields < proof field count"
-    );
-    let num_inputs = total_fields - PROOF_NUM_FIELDS;
-
-    // Next num_inputs × 32 bytes = public inputs
-    let mut public_inputs = Vec::with_capacity(num_inputs);
-    let mut cursor = 4; // start right after the 4-byte header
-    for _ in 0..num_inputs {
-        let mut bytes32 = [0u8; 32];
-        bytes32.copy_from_slice(&bytes[cursor..cursor + 32]);
-        public_inputs.push(bytes_to_fr(&bytes32));
-        cursor += 32;
-    }
-
-    // Remaining bytes = proof (must be 440 × 32 bytes)
-    let proof_bytes = bytes[cursor..].to_vec();
-    assert!(
-        proof_bytes.len() == PROOF_NUM_FIELDS * 32,
-        "invalid proof length"
-    );
-
-    (public_inputs, proof_bytes)
-}

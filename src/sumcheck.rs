@@ -1,115 +1,91 @@
 //! Sum-check verifier
+use soroban_sdk::{bytesn, Env, Vec};
+use soroban_sdk::crypto::bn254::Fr;
 use crate::{
-    field::Fr,
     relations::accumulate_relation_evaluations,
-    types::{Transcript, VerificationKey},
+    types::{Proof, Transcript, VerificationKey},
 };
+use core::clone::Clone;
 
-#[cfg(not(feature = "std"))]
-use alloc::{boxed, format, string::String};
-
-#[cfg(feature = "std")]
-use lazy_static::lazy_static;
-
-#[cfg(not(feature = "std"))]
-use once_cell::race::OnceBox;
-
-#[cfg(feature = "std")]
-lazy_static! {
-    /// 8-point barycentric coefficients
-    static ref BARY: [Fr; 8] = [
-        "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffec51",
-        "0x00000000000000000000000000000000000000000000000000000000000002d0",
-        "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffff11",
-        "0x0000000000000000000000000000000000000000000000000000000000000090",
-        "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffff71",
-        "0x00000000000000000000000000000000000000000000000000000000000000f0",
-        "0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593effffd31",
-        "0x00000000000000000000000000000000000000000000000000000000000013b0",
-    ].map(Fr::from_str);
-}
-
-#[cfg(not(feature = "std"))]
-static BARY_BOX: OnceBox<[Fr; 8]> = OnceBox::new();
-
-#[cfg(not(feature = "std"))]
-fn get_bary() -> &'static [Fr; 8] {
-    BARY_BOX.get_or_init(|| {
-        alloc::boxed::Box::new([
-            Fr::from_str("0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffec51"),
-            Fr::from_str("0x00000000000000000000000000000000000000000000000000000000000002d0"),
-            Fr::from_str("0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffff11"),
-            Fr::from_str("0x0000000000000000000000000000000000000000000000000000000000000090"),
-            Fr::from_str("0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffff71"),
-            Fr::from_str("0x00000000000000000000000000000000000000000000000000000000000000f0"),
-            Fr::from_str("0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593effffd31"),
-            Fr::from_str("0x00000000000000000000000000000000000000000000000000000000000013b0"),
-        ])
-    })
+/// 8-point barycentric coefficients
+fn get_bary(env: &Env) -> [Fr; 8] {
+    [
+        Fr::from_bytes(bytesn!(env, 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffec51)),
+        Fr::from_bytes(bytesn!(env, 0x00000000000000000000000000000000000000000000000000000000000002d0)),
+        Fr::from_bytes(bytesn!(env, 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffff11)),
+        Fr::from_bytes(bytesn!(env, 0x0000000000000000000000000000000000000000000000000000000000000090)),
+        Fr::from_bytes(bytesn!(env, 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593efffff71)),
+        Fr::from_bytes(bytesn!(env, 0x00000000000000000000000000000000000000000000000000000000000000f0)),
+        Fr::from_bytes(bytesn!(env, 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593effffd31)),
+        Fr::from_bytes(bytesn!(env, 0x00000000000000000000000000000000000000000000000000000000000013b0)),
+    ]
 }
 
 /// Check if the sum of two univariates equals the target value
 #[inline(always)]
-fn check_round_sum(u: &[Fr], target: Fr) -> bool {
-    u[0] + u[1] == target
+fn check_round_sum(u: &Vec<Fr>, target: &Fr) -> bool {
+    let sum = u.get(0).unwrap() + u.get(1).unwrap();
+    sum == target.clone()
 }
 
-/// Calculate next target value for the sum-check
+/// Calculate next target value for the sum-check (barycentric interpolation)
 #[inline(always)]
-fn next_target(u: &[Fr], chi: Fr) -> Result<Fr, String> {
+fn next_target(env: &Env, u: &Vec<Fr>, chi: Fr) -> Fr {
+    let bary = get_bary(env);
+
     // B(χ) = ∏ (χ - i)
-    let mut b = Fr::one();
-    for i in 0..8 {
-        b = b * (chi - Fr::from_u64(i as u64));
+    let mut b = Fr::one(env);
+    for i in 0..8u32 {
+        b = b * (chi.clone() - Fr::from_u32(env, i));
     }
 
     // Σ u_i / (BARY[i] * (χ - i))
-    let mut acc = Fr::zero();
-    for i in 0..8 {
-        #[cfg(feature = "std")]
-        let bary_val = BARY[i];
-        #[cfg(not(feature = "std"))]
-        let bary_val = get_bary()[i];
-
-        let denom = bary_val * (chi - Fr::from_u64(i as u64));
-        let inv = denom
-            .inverse()
-            .ok_or_else(|| format!("sum-check denominator is zero at i={}", i))?;
-        acc = acc + (u[i] * inv);
+    let mut acc = Fr::zero(env);
+    for i in 0..8u32 {
+        let bary_val = bary[i as usize].clone();
+        let denom = bary_val * (chi.clone() - Fr::from_u32(env, i));
+        let inv = denom.inv();
+        acc = acc + (u.get(i).unwrap() * inv);
     }
 
-    Ok(b * acc)
+    b * acc
 }
 
 #[inline(always)]
-fn update_pow(pow: Fr, gate_ch: Fr, chi: Fr) -> Fr {
-    pow * (Fr::one() + chi * (gate_ch - Fr::one()))
+fn update_pow(env: &Env, pow: Fr, gate_ch: Fr, chi: Fr) -> Fr {
+    let one = Fr::one(env);
+    pow * (one.clone() + chi * (gate_ch - one))
 }
 
 pub fn verify_sumcheck(
-    proof: &crate::types::Proof,
+    env: &Env,
+    proof: &Proof,
     tx: &Transcript,
     vk: &VerificationKey,
-) -> Result<(), String> {
+) -> Result<(), crate::verifier::VerifyError> {
     let log_n = vk.log_circuit_size as usize;
-    let mut target = Fr::zero();
-    let mut pow_par = Fr::one();
+    let mut target = Fr::zero(env);
+    let mut pow_par = Fr::one(env);
 
     // 1) Each round sum check and next target/pow calculation
     for r in 0..log_n {
-        let uni = &proof.sumcheck_univariates[r];
+        let uni = proof.sumcheck_univariates.get(r as u32).unwrap();
+        // println!("{:?}", target);
+        // println!("{:?}", uni);
 
-        if !check_round_sum(uni, target) {
-            return Err(format!("sum-check round {r}: linear check failed"));
+        if !check_round_sum(&uni, &target) {
+            return Err(crate::verifier::VerifyError::SumcheckFailed);
         }
 
-        let chi = tx.sumcheck_u_challenges[r];
-        target = next_target(uni, chi)?;
-        pow_par = update_pow(pow_par, tx.gate_challenges[r], chi);
+        let chi = tx.sumcheck_u_challenges.get(r as u32).unwrap();
+        target = next_target(env, &uni, chi.clone());
+        let gate_ch = tx.gate_challenges.get(r as u32).unwrap();
+        pow_par = update_pow(env, pow_par, gate_ch, chi);
     }
 
     // 2) Final relation summation
     let grand = accumulate_relation_evaluations(
+        env,
         &proof.sumcheck_evaluations,
         &tx.rel_params,
         &tx.alphas,
@@ -119,14 +95,6 @@ pub fn verify_sumcheck(
     if grand == target {
         Ok(())
     } else {
-        crate::trace!("===== SUMCHECK FINAL CHECK FAILED =====");
-        crate::trace!("grand_relation = 0x{}", hex::encode(grand.to_bytes()));
-        crate::trace!("target = 0x{}", hex::encode(target.to_bytes()));
-        crate::trace!(
-            "difference = 0x{}",
-            hex::encode((grand - target).to_bytes())
-        );
-        crate::trace!("======================================");
-        Err("Final relation ≠ target".into())
+        Err(crate::verifier::VerifyError::SumcheckFailed)
     }
 }

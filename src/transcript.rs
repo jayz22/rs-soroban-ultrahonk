@@ -1,216 +1,215 @@
 //! Fiat–Shamir transcript for UltraHonk
 
-use crate::trace;
-use crate::{
-    field::Fr,
-    hash::hash32,
-    types::{Proof, RelationParameters, Transcript, CONST_PROOF_SIZE_LOG_N},
-};
-use ark_bn254::G1Affine;
+use soroban_sdk::{Bytes, BytesN, Env, U256, Vec};
+use soroban_sdk::crypto::bn254::{Bn254G1Affine, Fr};
+use crate::types::{Proof, RelationParameters, Transcript, CONST_PROOF_SIZE_LOG_N};
+use crate::utils::eth_g1_to_bb_g1;
+use core::{convert::Into, clone::Clone};
 
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
-
-fn push_point(buf: &mut Vec<u8>, pt: &G1Affine) {
-    // Serialize an Fq coordinate into two bn254::Fr limbs (lo136, hi<=118)
-    use crate::utils::fq_to_halves_be;
-    let (x_lo, x_hi) = fq_to_halves_be(&pt.x);
-    let (y_lo, y_hi) = fq_to_halves_be(&pt.y);
-    buf.extend_from_slice(&x_lo);
-    buf.extend_from_slice(&x_hi);
-    buf.extend_from_slice(&y_lo);
-    buf.extend_from_slice(&y_hi);
+/// Push a G1 point to the buffer in 128-byte bb format for Fiat-Shamir hashing
+fn push_point(buf: &mut Bytes, pt: &Bn254G1Affine) {
+    let eth_bytes = pt.to_array();  // [u8; 64] ETH format
+    let bb_bytes = eth_g1_to_bb_g1(&eth_bytes);  // [u8; 128] bb format
+    buf.extend_from_slice(&bb_bytes);
 }
 
-fn split(fr: Fr) -> (Fr, Fr) {
-    let b = fr.to_bytes();
+/// Split a 256-bit Fr into two 128-bit halves (lo, hi)
+fn split(env: &Env, fr: Fr) -> (Fr, Fr) {
+    let b = fr.to_bytes().to_array();
     let mut lo = [0u8; 32];
     lo[16..].copy_from_slice(&b[16..]);
     let mut hi = [0u8; 32];
     hi[16..].copy_from_slice(&b[..16]);
-    (Fr::from_bytes(&lo), Fr::from_bytes(&hi))
+    (
+        Fr::from_bytes(BytesN::from_array(env, &lo)),
+        Fr::from_bytes(BytesN::from_array(env, &hi))
+    )
 }
 
+/// Hash bytes to Fr using Soroban keccak256
 #[inline(always)]
-fn hash_to_fr(bytes: &[u8]) -> Fr {
-    Fr::from_bytes(&hash32(bytes))
+fn hash_to_fr(env: &Env, data: &Bytes) -> Fr {
+    let hash = env.crypto().keccak256(data);
+    // println!("hash {:?}", hash.to_bytes());
+    Fr::from_bytes_checked(hash.into())
 }
 
-fn u64_to_be32(x: u64) -> [u8; 32] {
-    let mut out = [0u8; 32];
-    out[24..].copy_from_slice(&x.to_be_bytes());
-    out
+/// Convert u32 to 32-byte big-endian representation
+fn u32_to_be_bytes(env: &Env, val: u32) -> Bytes {
+    U256::from_u32(env, val).to_be_bytes()
 }
 
 fn gen_eta(
+    env: &Env,
     proof: &Proof,
-    pub_inputs: &[Vec<u8>],
-    cs: u64,
-    pis_total: u64,
-    offset: u64,
+    pub_inputs: &Vec<Fr>,
+    cs: u32,
+    pis_total: u32,
+    offset: u32,
 ) -> (RelationParameters, Fr) {
-    let mut data = Vec::new();
-    data.extend_from_slice(&u64_to_be32(cs));
-    data.extend_from_slice(&u64_to_be32(pis_total));
-    data.extend_from_slice(&u64_to_be32(offset));
-    for pi in pub_inputs {
-        data.extend_from_slice(pi);
-    }
-    // Append pairing point object (16 Fr) after public inputs
-    for fr in &proof.pairing_point_object {
-        data.extend_from_slice(&fr.to_bytes());
-    }
-    for w in &[&proof.w1, &proof.w2, &proof.w3] {
-        push_point(&mut data, &w.to_affine());
+    let mut data = Bytes::new(env);
+    data.append(&u32_to_be_bytes(env, cs));
+    data.append(&u32_to_be_bytes(env, pis_total));
+    data.append(&u32_to_be_bytes(env, offset));
+
+    // Serialize public inputs
+    for pi in pub_inputs.iter() {
+        data.append(&pi.to_bytes().into());
     }
 
-    let h = hash_to_fr(&data);
-    let (eta, eta_two) = split(h);
-    let h2 = hash_to_fr(&h.to_bytes());
-    let (eta_three, _) = split(h2);
+    // Append pairing point object (16 Fr) after public inputs
+    for fr in proof.pairing_point_object.iter() {
+        data.append(&fr.to_bytes().into());
+    }
+
+    // Serialize w1, w2, w3
+    push_point(&mut data, &proof.w1);
+    push_point(&mut data, &proof.w2);
+    push_point(&mut data, &proof.w3);
+
+    
+    // println!("before hash {:?}", data);
+    let h = hash_to_fr(env, &data);
+    // println!("after hash {:?}", h);
+    let (eta, eta_two) = split(env, h.clone());
+
+    let h_bytes: Bytes = h.to_bytes().into();
+    let h2 = hash_to_fr(env, &h_bytes);
+    let (eta_three, _) = split(env, h2.clone());
 
     (
         RelationParameters {
             eta,
             eta_two,
             eta_three,
-            beta: Fr::zero(),
-            gamma: Fr::zero(),
-            public_inputs_delta: Fr::zero(),
+            beta: Fr::zero(env),
+            gamma: Fr::zero(env),
+            public_inputs_delta: Fr::zero(env),
         },
         h2,
     )
 }
 
-fn gen_beta_gamma(prev: Fr, proof: &Proof) -> (Fr, Fr, Fr) {
-    let mut data = prev.to_bytes().to_vec();
-    for w in &[
-        &proof.lookup_read_counts,
-        &proof.lookup_read_tags,
-        &proof.w4,
-    ] {
-        push_point(&mut data, &w.to_affine());
-    }
-    let h = hash_to_fr(&data);
-    let (beta, gamma) = split(h);
+fn gen_beta_gamma(env: &Env, prev: Fr, proof: &Proof) -> (Fr, Fr, Fr) {
+    let mut data: Bytes = prev.to_bytes().into();
+
+    // Serialize lookup_read_counts, lookup_read_tags, w4
+    push_point(&mut data, &proof.lookup_read_counts);
+    push_point(&mut data, &proof.lookup_read_tags);
+    push_point(&mut data, &proof.w4);
+
+    let h = hash_to_fr(env, &data);
+    let (beta, gamma) = split(env, h.clone());
     (beta, gamma, h)
 }
 
-fn gen_alphas(prev: Fr, proof: &Proof) -> (Vec<Fr>, Fr) {
-    let mut data = prev.to_bytes().to_vec();
-    for w in &[&proof.lookup_inverses, &proof.z_perm] {
-        push_point(&mut data, &w.to_affine());
-    }
-    let mut cur = hash_to_fr(&data);
+fn gen_alphas(env: &Env, prev: Fr, proof: &Proof) -> (Vec<Fr>, Fr) {
+    let mut data: Bytes = prev.to_bytes().into();
 
-    let mut alphas = Vec::with_capacity(25);
-    let (a0, a1) = split(cur);
-    alphas.push(a0);
-    alphas.push(a1);
+    // Serialize lookup_inverses, z_perm
+    push_point(&mut data, &proof.lookup_inverses);
+    push_point(&mut data, &proof.z_perm);
+
+    let mut cur = hash_to_fr(env, &data);
+
+    let mut alphas: Vec<Fr> = Vec::new(env);
+    let (a0, a1) = split(env, cur.clone());
+    alphas.push_back(a0);
+    alphas.push_back(a1);
 
     while alphas.len() < 25 {
-        cur = hash_to_fr(&cur.to_bytes());
-        let (lo, hi) = split(cur);
-        alphas.push(lo);
+        let cur_bytes: Bytes = cur.to_bytes().into();
+        cur = hash_to_fr(env, &cur_bytes);
+        let (lo, hi) = split(env, cur.clone());
+        alphas.push_back(lo);
         if alphas.len() < 25 {
-            alphas.push(hi);
+            alphas.push_back(hi);
         }
     }
     (alphas, cur)
 }
 
-fn gen_challenges(mut cur: Fr, rounds: usize) -> (Vec<Fr>, Fr) {
-    let mut out = Vec::with_capacity(rounds);
+fn gen_challenges(env: &Env, mut cur: Fr, rounds: u32) -> (Vec<Fr>, Fr) {
+    let mut out: Vec<Fr> = Vec::new(env);
     for _ in 0..rounds {
-        cur = hash_to_fr(&cur.to_bytes());
-        out.push(split(cur).0);
+        let cur_bytes: Bytes = cur.to_bytes().into();
+        cur = hash_to_fr(env, &cur_bytes);
+        let (lo, _) = split(env, cur.clone());
+        out.push_back(lo);
     }
     (out, cur)
 }
 
 pub fn generate_transcript(
+    env: &Env,
     proof: &Proof,
-    pub_inputs: &[Vec<u8>],
-    cs: u64,
-    pis_total: u64,
-    offset: u64,
+    pub_inputs: Vec<Fr>,
+    cs: u32,
+    pis_total: u32,
+    offset: u32,
 ) -> Transcript {
     // 1) η
-    let (mut rp, mut cur) = gen_eta(proof, pub_inputs, cs, pis_total, offset);
+    let (mut rp, mut cur) = gen_eta(env, proof, &pub_inputs, cs, pis_total, offset);
 
     // 2) β, γ
-    let (beta, gamma, tmp) = gen_beta_gamma(cur, proof);
+    let (beta, gamma, tmp) = gen_beta_gamma(env, cur, proof);
     rp.beta = beta;
     rp.gamma = gamma;
     cur = tmp;
 
-    // 3) α’s
-    let (alphas, tmp) = gen_alphas(cur, proof);
+    // 3) α's
+    let (alphas, tmp) = gen_alphas(env, cur, proof);
     cur = tmp;
 
     // 4) gate challenges (padded to constant proof size)
-    let (gate_chals, tmp) = gen_challenges(cur, CONST_PROOF_SIZE_LOG_N);
+    let (gate_chals, tmp) = gen_challenges(env, cur, CONST_PROOF_SIZE_LOG_N as u32);
     cur = tmp;
 
     // 5) sumcheck challenges - sumcheckUnivariates
     let (u_chals, tmp) = {
         let mut t = cur;
-        let mut vs = Vec::with_capacity(CONST_PROOF_SIZE_LOG_N);
-        for r in 0..CONST_PROOF_SIZE_LOG_N {
-            let mut d = t.to_bytes().to_vec();
-            for &c in &proof.sumcheck_univariates[r] {
-                d.extend_from_slice(&c.to_bytes());
+        let mut vs: Vec<Fr> = Vec::new(env);
+        for row in proof.sumcheck_univariates.iter() {
+            let mut d: Bytes = t.to_bytes().into();
+            for c in row.iter() {
+                d.append(&c.to_bytes().into());
             }
-            t = hash_to_fr(&d);
-            vs.push(split(t).0);
-            cur = t; // update cur at each iteration
+            t = hash_to_fr(env, &d);
+            let (lo, _) = split(env, t.clone());
+            vs.push_back(lo);
         }
-        (vs, cur)
+        (vs, t)
     };
+    cur = tmp;
 
     // 6) ρ
-    let mut data = cur.to_bytes().to_vec();
-    for &e in &proof.sumcheck_evaluations {
-        data.extend_from_slice(&e.to_bytes());
+    let mut data: Bytes = cur.to_bytes().into();
+    for e in proof.sumcheck_evaluations.iter() {
+        data.append(&e.to_bytes().into());
     }
-    let rho = split(hash_to_fr(&data)).0;
-    cur = hash_to_fr(&data);
+    let (rho, _) = split(env, hash_to_fr(env, &data));
+    cur = hash_to_fr(env, &data);
 
     // 7) gemini_r
-    let mut data = cur.to_bytes().to_vec();
-    for pt in &proof.gemini_fold_comms {
-        push_point(&mut data, &pt.to_affine());
+    let mut data: Bytes = cur.to_bytes().into();
+    for pt in proof.gemini_fold_comms.iter() {
+        push_point(&mut data, &pt);
     }
-    let gemini_r = split(hash_to_fr(&data)).0;
-    cur = hash_to_fr(&data);
+    let (gemini_r, _) = split(env, hash_to_fr(env, &data));
+    cur = hash_to_fr(env, &data);
 
     // 8) shplonk_nu
-    let mut data = cur.to_bytes().to_vec();
-    for &a in &proof.gemini_a_evaluations {
-        data.extend_from_slice(&a.to_bytes());
+    let mut data: Bytes = cur.to_bytes().into();
+    for a in proof.gemini_a_evaluations.iter() {
+        data.append(&a.to_bytes().into());
     }
-    let shplonk_nu = split(hash_to_fr(&data)).0;
-    cur = hash_to_fr(&data);
+    let (shplonk_nu, _) = split(env, hash_to_fr(env, &data));
+    cur = hash_to_fr(env, &data);
 
     // 9) shplonk_z
-    let mut data = cur.to_bytes().to_vec();
-    push_point(&mut data, &proof.shplonk_q.to_affine());
-    let shplonk_z = split(hash_to_fr(&data)).0;
-
-    trace!("===== TRANSCRIPT PARAMETERS =====");
-    trace!("eta = 0x{}", hex::encode(rp.eta.to_bytes()));
-    trace!("eta_two = 0x{}", hex::encode(rp.eta_two.to_bytes()));
-    trace!("eta_three = 0x{}", hex::encode(rp.eta_three.to_bytes()));
-    trace!("beta = 0x{}", hex::encode(rp.beta.to_bytes()));
-    trace!("gamma = 0x{}", hex::encode(rp.gamma.to_bytes()));
-    trace!("rho = 0x{}", hex::encode(rho.to_bytes()));
-    trace!("gemini_r = 0x{}", hex::encode(gemini_r.to_bytes()));
-    trace!("shplonk_nu = 0x{}", hex::encode(shplonk_nu.to_bytes()));
-    trace!("shplonk_z = 0x{}", hex::encode(shplonk_z.to_bytes()));
-    trace!("circuit_size = {}", cs);
-    trace!("public_inputs_total = {}", pis_total);
-    trace!("public_inputs_offset = {}", offset);
-    trace!("=================================");
+    let mut data: Bytes = cur.to_bytes().into();
+    push_point(&mut data, &proof.shplonk_q);
+    let (shplonk_z, _) = split(env, hash_to_fr(env, &data));
 
     Transcript {
         rel_params: rp,

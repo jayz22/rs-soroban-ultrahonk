@@ -1,15 +1,12 @@
-use crate::field::Fr;
-use ark_bn254::{Fq, G1Affine};
+use soroban_sdk::{crypto::bn254::{Bn254G1Affine, Fr}, Vec};
 
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
 
 /// Number of subrelations in the Ultra Honk protocol.
-pub const NUMBER_OF_SUBRELATIONS: usize = 26;
-pub const CONST_PROOF_SIZE_LOG_N: usize = 28;
+pub const CONST_PROOF_SIZE_LOG_N: u32 = 28;
 
 /// Wire indices for the Ultra Honk protocol.
 #[derive(Copy, Clone, Debug)]
+#[repr(u32)]
 pub enum Wire {
     Qm = 0,
     Qc = 1,
@@ -53,70 +50,45 @@ pub enum Wire {
     ZPermShift = 39,
 }
 
-impl Wire {
-    pub fn index(&self) -> usize {
-        *self as usize
-    }
-}
-
-/// A G1 point in affine coordinates.
-#[derive(Clone, Debug)]
-pub struct G1Point {
-    pub x: Fq,
-    pub y: Fq,
-}
-
-impl G1Point {
-    /// Convert an ark_ec-affine point into our wrapper.
-    pub fn from_affine(pt: &G1Affine) -> Self {
-        G1Point { x: pt.x, y: pt.y }
-    }
-
-    /// Convert back to ark_ec-affine for pairing.
-    pub fn to_affine(&self) -> G1Affine {
-        G1Affine::new(self.x, self.y)
-    }
-}
-
 /// The verification key structure
 #[derive(Clone, Debug)]
 pub struct VerificationKey {
-    pub circuit_size: u64,
-    pub log_circuit_size: u64,
-    pub public_inputs_size: u64,
-    pub pub_inputs_offset: u64,
+    pub circuit_size: u32,
+    pub log_circuit_size: u32,
+    pub public_inputs_size: u32,
+    pub pub_inputs_offset: u32,
     // Selectors and wire commitments:
-    pub qm: G1Point,
-    pub qc: G1Point,
-    pub ql: G1Point,
-    pub qr: G1Point,
-    pub qo: G1Point,
-    pub q4: G1Point,
-    pub q_lookup: G1Point,
-    pub q_arith: G1Point,
-    pub q_delta_range: G1Point,
-    pub q_elliptic: G1Point,
-    pub q_memory: G1Point,
-    pub q_nnf: G1Point,
-    pub q_poseidon2_external: G1Point,
-    pub q_poseidon2_internal: G1Point,
+    pub qm: Bn254G1Affine,
+    pub qc: Bn254G1Affine,
+    pub ql: Bn254G1Affine,
+    pub qr: Bn254G1Affine,
+    pub qo: Bn254G1Affine,
+    pub q4: Bn254G1Affine,
+    pub q_lookup: Bn254G1Affine,
+    pub q_arith: Bn254G1Affine,
+    pub q_delta_range: Bn254G1Affine,
+    pub q_elliptic: Bn254G1Affine,
+    pub q_memory: Bn254G1Affine,
+    pub q_nnf: Bn254G1Affine,
+    pub q_poseidon2_external: Bn254G1Affine,
+    pub q_poseidon2_internal: Bn254G1Affine,
     // Copy constraints:
-    pub s1: G1Point,
-    pub s2: G1Point,
-    pub s3: G1Point,
-    pub s4: G1Point,
-    pub id1: G1Point,
-    pub id2: G1Point,
-    pub id3: G1Point,
-    pub id4: G1Point,
+    pub s1: Bn254G1Affine,
+    pub s2: Bn254G1Affine,
+    pub s3: Bn254G1Affine,
+    pub s4: Bn254G1Affine,
+    pub id1: Bn254G1Affine,
+    pub id2: Bn254G1Affine,
+    pub id3: Bn254G1Affine,
+    pub id4: Bn254G1Affine,
     // Lookup table commitments:
-    pub t1: G1Point,
-    pub t2: G1Point,
-    pub t3: G1Point,
-    pub t4: G1Point,
+    pub t1: Bn254G1Affine,
+    pub t2: Bn254G1Affine,
+    pub t3: Bn254G1Affine,
+    pub t4: Bn254G1Affine,
     // Fixed first/last
-    pub lagrange_first: G1Point,
-    pub lagrange_last: G1Point,
+    pub lagrange_first: Bn254G1Affine,
+    pub lagrange_last: Bn254G1Affine,
 }
 
 /// The Proof structure
@@ -125,24 +97,27 @@ pub struct Proof {
     // Pairing point object (16 Fr elements)
     pub pairing_point_object: Vec<Fr>,
     // Wire commitments
-    pub w1: G1Point,
-    pub w2: G1Point,
-    pub w3: G1Point,
-    pub w4: G1Point,
+    pub w1: Bn254G1Affine,
+    pub w2: Bn254G1Affine,
+    pub w3: Bn254G1Affine,
+    pub w4: Bn254G1Affine,
     // Lookup helpers
-    pub lookup_read_counts: G1Point,
-    pub lookup_read_tags: G1Point,
-    pub lookup_inverses: G1Point,
-    pub z_perm: G1Point,
+    pub lookup_read_counts: Bn254G1Affine,
+    pub lookup_read_tags: Bn254G1Affine,
+    pub lookup_inverses: Bn254G1Affine,
+    pub z_perm: Bn254G1Affine,
     // Sumcheck polynomials
     pub sumcheck_univariates: Vec<Vec<Fr>>, // 28 × 8
-    pub sumcheck_evaluations: Vec<Fr>,      // 41 (NUMBER_OF_ENTITIES)
+    // TODO: verify 40 vs 41 evaluations - current proof files have exactly 40 evals,
+    // matching NUMBER_OF_ENTITIES in shplemini.rs. The 41 may have been a future-proofing
+    // that never materialized, or for a different circuit configuration.
+    pub sumcheck_evaluations: Vec<Fr>,      // NUMBER_OF_ENTITIES (35 unshifted + 5 shifted)
     // Gemini fold commitments
-    pub gemini_fold_comms: Vec<G1Point>, // 27
+    pub gemini_fold_comms: Vec<Bn254G1Affine>, // 27
     pub gemini_a_evaluations: Vec<Fr>,   // 28
     // Shplonk
-    pub shplonk_q: G1Point,
-    pub kzg_quotient: G1Point,
+    pub shplonk_q: Bn254G1Affine,
+    pub kzg_quotient: Bn254G1Affine,
 }
 
 /// Relation parameters (η, η₂, η₃, β, γ, public_inputs_delta).
