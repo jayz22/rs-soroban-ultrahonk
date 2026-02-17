@@ -1,9 +1,6 @@
 use crate::field::Fr;
 use crate::types::G1Point;
 
-#[cfg(not(feature = "std"))]
-use alloc::string::String;
-
 /// trace! macro is a lightweight debug print macro that only outputs when the `trace` feature is enabled.
 /// you can use it like this: cargo test --features trace -- --nocapture / cargo run --features trace
 #[macro_export]
@@ -16,22 +13,32 @@ macro_rules! trace {
     };
 }
 
-/// ark_bn254::Fr → BE fixed-width hex (0x + 64 nibbles)
-#[inline(always)]
-pub fn fr_to_hex(fr: &Fr) -> String {
-    let mut s = String::from("0x");
-    s.push_str(&hex::encode(fr.to_bytes()));
+/// Convert a byte slice to a hex string (e.g. "0x1a2b...").
+/// Only compiled under std+trace since it allocates a String.
+#[cfg(all(feature = "trace", feature = "std"))]
+pub fn bytes_to_hex_string(b: &[u8]) -> String {
+    const HEX_CHARS: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(2 + b.len() * 2);
+    s.push_str("0x");
+    for &byte in b {
+        s.push(HEX_CHARS[(byte >> 4) as usize] as char);
+        s.push(HEX_CHARS[(byte & 0x0f) as usize] as char);
+    }
     s
 }
 
+/// ark_bn254::Fr → BE fixed-width hex (0x + 64 nibbles)
+#[cfg(all(feature = "trace", feature = "std"))]
+#[inline(always)]
+pub fn fr_to_hex(fr: &Fr) -> String {
+    bytes_to_hex_string(&fr.to_bytes())
+}
+
 /// G1Point → (x_hex, y_hex)
+#[cfg(all(feature = "trace", feature = "std"))]
 #[inline(always)]
 pub fn g1_to_hex(pt: &G1Point) -> (String, String) {
-    let mut x = String::from("0x");
-    let mut y = String::from("0x");
-    x.push_str(&hex::encode(pt.x));
-    y.push_str(&hex::encode(pt.y));
-    (x, y)
+    (bytes_to_hex_string(&pt.x), bytes_to_hex_string(&pt.y))
 }
 
 /// Outputs commitment/scalar pairs
@@ -111,8 +118,8 @@ pub fn dbg_vec(tag: &str, xs: &[Fr]) {
     {
         for (i, v) in xs.iter().enumerate() {
             trace!(
-                "{tag}[{i:02}] = 0x{}",
-                hex::encode(v.to_bytes()),
+                "{tag}[{i:02}] = {}",
+                bytes_to_hex_string(&v.to_bytes()),
                 tag = tag,
                 i = i
             );
@@ -129,7 +136,7 @@ pub fn dbg_vec(tag: &str, xs: &[Fr]) {
 pub fn dbg_fr(tag: &str, x: &Fr) {
     #[cfg(feature = "trace")]
     {
-        trace!("{:<18}: 0x{}", tag, hex::encode(x.to_bytes()));
+        trace!("{:<18}: {}", tag, bytes_to_hex_string(&x.to_bytes()));
     }
     #[cfg(not(feature = "trace"))]
     {

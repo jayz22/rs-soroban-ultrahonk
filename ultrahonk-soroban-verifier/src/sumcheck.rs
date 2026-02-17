@@ -126,17 +126,17 @@ pub fn verify_sumcheck(
     if grand_honk_relation_sum == round_target {
         Ok(())
     } else {
-        crate::trace!("===== SUMCHECK FINAL CHECK FAILED =====");
-        crate::trace!(
-            "grand_relation = 0x{}",
-            hex::encode(grand_honk_relation_sum.to_bytes())
-        );
-        crate::trace!("target = 0x{}", hex::encode(round_target.to_bytes()));
-        crate::trace!(
-            "difference = 0x{}",
-            hex::encode((grand_honk_relation_sum - round_target).to_bytes())
-        );
-        crate::trace!("======================================");
+        #[cfg(all(feature = "trace", feature = "std"))]
+        {
+            crate::trace!("===== SUMCHECK FINAL CHECK FAILED =====");
+            let grand_hex = crate::debug::bytes_to_hex_string(&grand_honk_relation_sum.to_bytes());
+            let target_hex = crate::debug::bytes_to_hex_string(&round_target.to_bytes());
+            let diff_hex = crate::debug::bytes_to_hex_string(&(grand_honk_relation_sum - round_target).to_bytes());
+            crate::trace!("grand_relation = {}", grand_hex);
+            crate::trace!("target = {}", target_hex);
+            crate::trace!("difference = {}", diff_hex);
+            crate::trace!("======================================");
+        }
         Err("sumcheck final mismatch")
     }
 }

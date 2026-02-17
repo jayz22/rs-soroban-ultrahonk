@@ -272,15 +272,19 @@ pub fn generate_transcript(
         generate_shplonk_z_challenge(env, proof, previous_challenge);
 
     trace!("===== TRANSCRIPT PARAMETERS =====");
-    trace!("eta = 0x{}", hex::encode(rp.eta.to_bytes()));
-    trace!("eta_two = 0x{}", hex::encode(rp.eta_two.to_bytes()));
-    trace!("eta_three = 0x{}", hex::encode(rp.eta_three.to_bytes()));
-    trace!("beta = 0x{}", hex::encode(rp.beta.to_bytes()));
-    trace!("gamma = 0x{}", hex::encode(rp.gamma.to_bytes()));
-    trace!("rho = 0x{}", hex::encode(rho.to_bytes()));
-    trace!("gemini_r = 0x{}", hex::encode(gemini_r.to_bytes()));
-    trace!("shplonk_nu = 0x{}", hex::encode(shplonk_nu.to_bytes()));
-    trace!("shplonk_z = 0x{}", hex::encode(shplonk_z.to_bytes()));
+    #[cfg(all(feature = "trace", feature = "std"))]
+    {
+        use crate::debug::bytes_to_hex_string;
+        trace!("eta = {}", bytes_to_hex_string(&rp.eta.to_bytes()));
+        trace!("eta_two = {}", bytes_to_hex_string(&rp.eta_two.to_bytes()));
+        trace!("eta_three = {}", bytes_to_hex_string(&rp.eta_three.to_bytes()));
+        trace!("beta = {}", bytes_to_hex_string(&rp.beta.to_bytes()));
+        trace!("gamma = {}", bytes_to_hex_string(&rp.gamma.to_bytes()));
+        trace!("rho = {}", bytes_to_hex_string(&rho.to_bytes()));
+        trace!("gemini_r = {}", bytes_to_hex_string(&gemini_r.to_bytes()));
+        trace!("shplonk_nu = {}", bytes_to_hex_string(&shplonk_nu.to_bytes()));
+        trace!("shplonk_z = {}", bytes_to_hex_string(&shplonk_z.to_bytes()));
+    }
     trace!("circuit_size = {}", circuit_size);
     trace!("public_inputs_total = {}", public_inputs_size);
     trace!("public_inputs_offset = {}", pub_inputs_offset);
